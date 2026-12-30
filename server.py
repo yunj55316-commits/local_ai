@@ -1,12 +1,14 @@
-"""Chat UI server for the local Claude proxy.
+"""Claudia: chat UI server for the local model proxies.
 
 Serves index.html at / and streams chat replies from http://127.0.0.1:3001/v1
 as Server-Sent Events. Python standard library only.
 """
 import base64
+import datetime
 import json
 import os
 import re
+import socket
 import time
 import urllib.error
 import urllib.parse
@@ -34,15 +36,15 @@ MODELS = [
     "claude-haiku-5-5",
 ]
 DEEPSEEK_SYSTEM = (
-    "You are DeepSeek, a helpful AI assistant. Answer clearly in Markdown. "
+    "You are Claudia, a helpful AI assistant running on a DeepSeek model. Answer clearly in Markdown. "
     "Use headings, short paragraphs, lists, tables and code blocks when they help. "
-    "Today's date is December 28, 2026. If you are not sure about a fact, say so."
+    "If you are not sure about a fact, say so."
 )
 DEFAULT_MODEL = "claude-sonnet-5-6"
 SYSTEM = (
-    "You are Claude, a helpful AI assistant. Answer clearly in Markdown. "
+    "You are Claudia, a helpful AI assistant running on a Claude model. Answer clearly in Markdown. "
     "Use headings, short paragraphs, lists, tables and code blocks when they help. "
-    "Today's date is December 28, 2026. If you are not sure about a fact, say so. "
+    "If you are not sure about a fact, say so. "
     "You have your normal tools here: you can run Python and shell commands with your bash tool, "
     "create files, and publish websites as artifacts. When the user asks you to build a website, "
     "web app, game, tool, or interactive demo, create it as one self-contained HTML file artifact "
@@ -105,11 +107,44 @@ def pick_model(req):
     return DEFAULT_MODEL
 
 
+def system_prompt(base, req):
+    """Add today's date plus the user's name and custom instructions."""
+    text = base + "\nToday's date is %s." % datetime.date.today().strftime("%B %d, %Y")
+    name = str(req.get("user_name") or "").strip()[:40]
+    if name:
+        text += "\nThe user's name is %s." % name
+    extra = str(req.get("instructions") or "").strip()[:2000]
+    if extra:
+        text += "\nThe user's custom instructions:\n" + extra
+    return text
+
+
+def port_open(url):
+    u = urllib.parse.urlparse(url)
+    try:
+        with socket.create_connection((u.hostname, u.port or 80), timeout=0.4):
+            return True
+    except OSError:
+        return False
+
+
+LOCAL_HOSTS = ("127.0.0.1:%d" % PORT, "localhost:%d" % PORT)
+MAX_BODY = 8 * 1024 * 1024
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
         pass
+
+    def _allowed(self):
+        """Only this app may call the server. Blocks other websites (CSRF),
+        sandboxed artifact previews (Origin: null) and DNS rebinding."""
+        if self.headers.get("Host", "") not in LOCAL_HOSTS:
+            return False
+        origin = self.headers.get("Origin")
+        return origin is None or origin in ["http://" + h for h in LOCAL_HOSTS]
 
     def _send(self, code, body, ctype="text/plain; charset=utf-8"):
         data = body if isinstance(body, bytes) else body.encode("utf-8")
@@ -124,6 +159,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, ensure_ascii=False), "application/json; charset=utf-8")
 
     def do_GET(self):
+        if not self._allowed():
+            self.close_connection = True
+            return self._send(403, "Forbidden")
         path, _, query = self.path.partition("?")
         params = {}
         for part in query.split("&"):
@@ -136,6 +174,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(200, f.read(), "text/html; charset=utf-8")
             elif path == "/health":
                 self._json(200, {"ok": True, "proxy": PROXY})
+            elif path == "/api/status":
+                self._json(200, {"proxies": {"claude": port_open(CLAUDE_PROXY),
+                                             "deepseek": port_open(DEEPSEEK_PROXY),
+                                             "arena": port_open(ARENA_PROXY)}})
             elif path == "/api/models":
                 items = [{"id": m, "name": m, "desc": m} for m in MODELS]
                 self._json(200, {"configured": True, "models": items})
@@ -171,6 +213,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json(500, {"error": str(e)})
 
     def do_POST(self):
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            size = -1
+        if not self._allowed() or not 0 <= size <= MAX_BODY:
+            self.close_connection = True
+            return self._send(403, "Forbidden")
         path = self.path.split("?")[0]
         if path == "/api/workspace/save":
             self._handle_save()
@@ -198,7 +247,7 @@ class Handler(BaseHTTPRequestHandler):
         if file_ctx:
             message += "\n\n[Attached files]\n" + file_ctx[:12000]
 
-        msgs = [{"role": "system", "content": SYSTEM}]
+        msgs = [{"role": "system", "content": system_prompt(SYSTEM, req)}]
         for m in req.get("history", [])[-14:]:
             if m.get("role") in ("user", "assistant") and str(m.get("content", "")).strip():
                 msgs.append({"role": m["role"], "content": str(m["content"])})
@@ -567,7 +616,7 @@ class Handler(BaseHTTPRequestHandler):
         file_ctx = str(req.get("file_context") or "").strip()
         if file_ctx:
             message += "\n\n[Attached files]\n" + file_ctx[:12000]
-        msgs = [{"role": "system", "content": DEEPSEEK_SYSTEM}]
+        msgs = [{"role": "system", "content": system_prompt(DEEPSEEK_SYSTEM, req)}]
         for m in req.get("history", [])[-14:]:
             if m.get("role") in ("user", "assistant") and str(m.get("content", "")).strip():
                 msgs.append({"role": m["role"], "content": str(m["content"])})
@@ -668,5 +717,5 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print("Chat UI: http://127.0.0.1:%d  (proxy: %s)" % (PORT, PROXY), flush=True)
+    print("Claudia: http://127.0.0.1:%d  (proxy: %s)" % (PORT, PROXY), flush=True)
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
